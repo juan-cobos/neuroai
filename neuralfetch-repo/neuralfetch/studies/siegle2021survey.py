@@ -13,7 +13,30 @@ _S3_PREFIX = "visual-coding-neuropixels/ecephys-cache"
 
 
 class Siegle2021Survey(study.Study):
-    """TODO: Fill dataset description"""
+    """Visual Coding Neuropixels: spiking activity across the mouse visual system.
+
+    Allen Brain Observatory survey of single-unit activity recorded simultaneously
+    with up to six Neuropixels probes in awake, head-fixed mice passively viewing
+    visual stimuli. Probes span visual cortex, visual thalamus, hippocampus and
+    midbrain, which the paper uses to reveal a functional hierarchy across areas.
+
+    Experimental Design:
+        - Neuropixels recordings (4-6 probes per session, spike-sorted units)
+        - 58 mice, one session each
+            * Cre lines for optotagging: 30 wt, 12 Sst, 8 Pvalb, 8 Vip
+        - Paradigm: passive viewing, with running-wheel behaviour
+            * brain_observatory_1.1 (32 sessions): gabors, flashes, drifting and
+              static gratings, natural scenes, natural movies, spontaneous
+            * functional_connectivity (26 sessions): gabors, flashes, drifting
+              gratings, dot motion, natural movies (repeated and shuffled),
+              spontaneous
+
+    Notes:
+        - Only session NWBs and metadata are downloaded; per-probe LFP files
+          (most of the ~795 GiB bucket) are skipped unless INCLUDE_LFP is set.
+        - load_units applies the unit QC thresholds (quality, amplitude_cutoff,
+          presence_ratio, isi_violations); ~40k of ~137k units pass.
+    """
 
     url: tp.ClassVar[str] = (
         "https://allensdk.readthedocs.io/en/latest/visual_coding_neuropixels.html"
@@ -38,7 +61,13 @@ class Siegle2021Survey(study.Study):
     # smaller, so LFP is skipped unless explicitly enabled.
     INCLUDE_LFP: tp.ClassVar[bool] = False
 
-    # metadata_path: Path = METADATA_PATH / "visual_coding_neuropixels_metadata.csv"
+    _info: tp.ClassVar[study.StudyInfo] = study.StudyInfo(
+        num_timelines=58,
+        num_subjects=58,
+        num_events_in_query=70389,
+        event_types_in_query={"Spikes", "Stimulus"},
+    )
+
     amplitude_cutoff: float = 0.1
     presence_ratio: float = 0.95
     isi_violations: float = 0.5
@@ -59,27 +88,52 @@ class Siegle2021Survey(study.Study):
             exclude=[] if self.INCLUDE_LFP else ["*_lfp.nwb"],
         ).download(overwrite=overwrite)
 
+    @property
+    def _download_path(self) -> Path:
+        return self.path / "download"
+
+    @property
+    def metadata_path(self) -> Path:
+        return self._download_path / "sessions.csv"
+
     @cached_property
     def metadata(self) -> pd.DataFrame:
         """Load the per-session metadata table for this dataset."""
         if not self.metadata_path.exists():
             raise ValueError(
-                "Metadata for {__self.__name__} not present. Download first."
+                f"Metadata for {type(self).__name__} not present. Download first."
             )
         return pd.read_csv(self.metadata_path)
 
-    def iter_timelines(self):
-        yield ...
+    def iter_timelines(self) -> tp.Iterator[dict[str, tp.Any]]:
+        for row in self.metadata.itertuples():
+            yield dict(
+                subject=str(row.specimen_id),
+                session=str(row.id),
+                session_type=row.session_type,
+                # "Sst-IRES-Cre/wt;Ai32(...)/wt" -> "Sst", "wt/wt" -> "wt"
+                cre_line=row.genotype.split("-")[0].split("/")[0],
+                sex=row.sex,
+                age_in_days=int(row.age_in_days),
+            )
+
+    def _nwb_path(self, session_id: str) -> Path:
+        return self._download_path / f"session_{session_id}" / f"session_{session_id}.nwb"
 
     def _load_nwb(self, session_id: str) -> pynwb.NWBFile:
         """Load the NWB file for session_id."""
-        if self._loaded_sessions != session_id or self._loaded_pynwb is None:
-            return pynwb.read_nwb(...)  # TODO: find the .zarr file for the session
+        if self._loaded_session != session_id or self._loaded_pynwb is None:
+            self._loaded_pynwb = pynwb.read_nwb(self._nwb_path(session_id))
+            self._loaded_session = session_id
         return self._loaded_pynwb
 
     def load_units(self, session_id: str, qc_only: bool = True) -> pd.DataFrame:
-        """Load the recorded units (neurons) for session_id."""
-        units = self._load_nwb(session_id).units.to_dataframe()
+        """Load the recorded units (neurons) for session_id, with their peak channel info."""
+        nwb = self._load_nwb(session_id)
+        # add each unit's peak-channel electrode info; the electrodes' local_index becomes local_index_channel
+        units = nwb.units.to_dataframe().join(
+            nwb.electrodes.to_dataframe(), on="peak_channel_id", rsuffix="_channel"
+        )
         if not qc_only:
             return units
         return units[
@@ -87,7 +141,6 @@ class Siegle2021Survey(study.Study):
             & (units["amplitude_cutoff"] <= self.amplitude_cutoff)
             & (units["presence_ratio"] >= self.presence_ratio)
             & (units["isi_violations"] <= self.isi_violations)
-            & (units["ecephys_structure_acronym"] != "")
         ]
 
     def load_behavior(self, session_id: str) -> dict[str, pd.DataFrame]:
@@ -99,5 +152,34 @@ class Siegle2021Survey(study.Study):
         }
 
     def load_trials(self, session_id: str) -> pd.DataFrame:
-        """Load all stimulus presentation intervals for session_id, tagged by stimulus_type."""
-        return self._load_nwb(session_id).trials.to_dataframe()
+        """Load all stimulus presentations for session_id in time order, tagged by stimulus_name."""
+        intervals = self._load_nwb(session_id).intervals
+        return (
+            pd.concat(
+                [
+                    intervals[name].to_dataframe().drop(columns=["tags", "timeseries"])
+                    for name in intervals
+                    if name.endswith("_presentations")
+                ],
+                ignore_index=True,
+            )
+            .sort_values("start_time")
+            .reset_index(drop=True)
+        )
+
+    def stimulus_types(self, session_id: str) -> list[str]:
+        """Return the unique stimulus names presented in session_id."""
+        trials = self.load_trials(session_id)
+        return trials.stimulus_name.unique().tolist()
+
+
+if __name__ == "__main__":
+    siegle = Siegle2021Survey(path="/mnt/data/datasets")
+    timeline = next(siegle.iter_timelines())
+    print(timeline)
+
+    session_id = timeline["session"]
+    nwb = siegle._load_nwb(session_id)
+    units = siegle.load_units(session_id)
+    print(units.head())
+    print(units.columns)
