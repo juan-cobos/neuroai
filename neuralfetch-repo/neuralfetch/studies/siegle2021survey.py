@@ -38,6 +38,8 @@ class Siegle2021Survey(study.Study):
           (most of the ~795 GiB bucket) are skipped unless INCLUDE_LFP is set.
         - load_units applies the unit QC thresholds (quality, amplitude_cutoff,
           presence_ratio, isi_violations); ~40k of ~137k units pass.
+        - Spikes events carry QC-unit firing rates (Hz) in bin_size bins, as an
+          mne RawArray read through a SpecialLoader, not raw spike times.
     """
 
     url: tp.ClassVar[str] = (
@@ -137,7 +139,7 @@ class Siegle2021Survey(study.Study):
         loader = study.SpecialLoader(
             method=self._load_firing_rates, timeline=timeline, n_bins=n_bins
         )
-        spikes = dict(
+        rates = dict(
             type="Spikes",
             filepath=loader.to_json(),
             start=0.0,
@@ -154,7 +156,7 @@ class Siegle2021Survey(study.Study):
                 description=trials["stimulus_name"],
             )
         )
-        return pd.concat([pd.DataFrame([spikes]), stimuli], ignore_index=True)
+        return pd.concat([pd.DataFrame([rates]), stimuli], ignore_index=True)
 
     def _load_firing_rates(
         self, timeline: dict[str, tp.Any], n_bins: int
@@ -189,8 +191,12 @@ class Siegle2021Survey(study.Study):
         """Load the recorded units (neurons) for session_id, with their peak channel info."""
         nwb = self._load_nwb(session_id)
         # add each unit's peak-channel electrode info; the electrodes' local_index becomes local_index_channel
-        units = nwb.units.to_dataframe().join(
-            nwb.electrodes.to_dataframe(), on="peak_channel_id", rsuffix="_channel"
+        units = nwb.units.to_dataframe().merge(
+            nwb.electrodes.to_dataframe(),
+            left_on="peak_channel_id",
+            right_index=True,
+            how="left",
+            suffixes=("", "_channel"),
         )
         if not qc_only:
             return units
@@ -232,7 +238,10 @@ class Siegle2021Survey(study.Study):
 
 
 if __name__ == "__main__":
-    siegle = Siegle2021Survey(path="/mnt/data/datasets")
+    import neuralset as ns
+    from neuralset.events import etypes
+
+    siegle = Siegle2021Survey(path="/mnt/data/datasets", query="timeline_index < 2")
     timeline = next(siegle.iter_timelines())
     print(timeline)
 
@@ -241,3 +250,21 @@ if __name__ == "__main__":
     units = siegle.load_units(session_id)
     print(units.head())
     print(units.columns)
+
+    events = siegle.run()  # first two sessions, via the query
+    rates_event = etypes.Spikes.from_dict(events[events.type == "Spikes"].iloc[0])
+    print(rates_event.filepath)
+    raw = rates_event.read()  # calls _load_firing_rates through the SpecialLoader
+    print(raw)
+
+    # unit ids differ per session: "per_recording" keeps each session's own units
+    # (padded to the largest session when batching) instead of one row per unit id
+    extractor = ns.extractors.SpikesExtractor(channel_order="per_recording")
+    extractor.prepare(events)  # registers the units as channels
+    for _, session_events in events.groupby("timeline"):
+        stims = session_events[session_events.type == "Stimulus"]
+        scene = stims[stims.description == "natural_scenes"].iloc[0]
+        segment = extractor(
+            session_events, start=scene.start - 0.5, duration=2, trigger=scene
+        )
+        print(segment.shape)  # (units in this session, 2 s * 10 Hz)
