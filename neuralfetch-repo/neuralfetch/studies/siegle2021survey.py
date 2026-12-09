@@ -2,6 +2,8 @@ import typing as tp
 from functools import cached_property
 from pathlib import Path
 
+import mne
+import numpy as np
 import pandas as pd
 import pynwb
 
@@ -42,6 +44,15 @@ class Siegle2021Survey(study.Study):
         "https://allensdk.readthedocs.io/en/latest/visual_coding_neuropixels.html"
     )
     dataset_name: tp.ClassVar[str] = "Visual Coding Neuropixels"
+    aliases: tp.ClassVar[tuple[str, ...]] = (
+        "Visual Coding Neuropixels",
+        "Allen Brain Observatory Neuropixels",
+    )
+    description: tp.ClassVar[str] = (
+        "Allen Brain Observatory Neuropixels survey: spiking from up to six probes "
+        "across mouse visual cortex, thalamus and hippocampus in 58 mice viewing "
+        "gratings, natural scenes and movies"
+    )
     bibtex: tp.ClassVar[str] = """
         @article{Siegle2021,
           author  = {Siegle, Joshua H. and Jia, Xiaoxuan and Durand, S{\'e}verine and others},
@@ -54,7 +65,7 @@ class Siegle2021Survey(study.Study):
           doi     = {10.1038/s41586-020-03171-x}
           }
     """
-    requirements: tp.ClassVar[tuple[str, ...]] = ("boto3", "botocore", "pynwb")
+    requirements: tp.ClassVar[tuple[str, ...]] = ("boto3", "botocore", "mne", "pynwb")
 
     # The full ecephys-cache is ~795 GiB, most of it per-probe LFP NWB files
     # (probe_*_lfp.nwb). The spike data (session_*.nwb) and metadata are much
@@ -71,6 +82,7 @@ class Siegle2021Survey(study.Study):
     amplitude_cutoff: float = 0.1
     presence_ratio: float = 0.95
     isi_violations: float = 0.5
+    bin_size: float = 0.1  # seconds; firing rates are sampled at 1 / bin_size Hz
 
     # Cache for each pynwb
     _loaded_session: str | None = None
@@ -116,6 +128,52 @@ class Siegle2021Survey(study.Study):
                 sex=row.sex,
                 age_in_days=int(row.age_in_days),
             )
+
+    def _load_timeline_events(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
+        session_id = timeline["session"]
+        # bins up to the last spike; passed to the loader so both agree on the length
+        spike_times = self._load_nwb(session_id).units["spike_times"].target.data[:]
+        n_bins = int(np.ceil(spike_times.max() / self.bin_size))
+        loader = study.SpecialLoader(
+            method=self._load_firing_rates, timeline=timeline, n_bins=n_bins
+        )
+        spikes = dict(
+            type="Spikes",
+            filepath=loader.to_json(),
+            start=0.0,
+            duration=n_bins * self.bin_size,
+            frequency=1 / self.bin_size,
+            subject=timeline["subject"],
+        )
+        trials = self.load_trials(session_id)
+        stimuli = pd.DataFrame(
+            dict(
+                type="Stimulus",
+                start=trials["start_time"],
+                duration=trials["stop_time"] - trials["start_time"],
+                description=trials["stimulus_name"],
+            )
+        )
+        return pd.concat([pd.DataFrame([spikes]), stimuli], ignore_index=True)
+
+    def _load_firing_rates(
+        self, timeline: dict[str, tp.Any], n_bins: int
+    ) -> mne.io.RawArray:
+        """Firing rates (Hz) of the QC units, in bin_size bins, one channel per unit."""
+        units = self.load_units(timeline["session"])
+        edges = np.arange(n_bins + 1) * self.bin_size
+        rates = np.stack(
+            [
+                np.histogram(st, bins=edges)[0] / self.bin_size
+                for st in units["spike_times"]
+            ]
+        )
+        info = mne.create_info(
+            [f"unit_{uid}" for uid in units.index],
+            sfreq=1 / self.bin_size,
+            ch_types="misc",
+        )
+        return mne.io.RawArray(rates, info, verbose=False)
 
     def _nwb_path(self, session_id: str) -> Path:
         return self._download_path / f"session_{session_id}" / f"session_{session_id}.nwb"
