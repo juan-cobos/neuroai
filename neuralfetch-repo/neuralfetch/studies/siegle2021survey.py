@@ -39,7 +39,9 @@ class Siegle2021Survey(study.Study):
         - load_units applies the unit QC thresholds (quality, amplitude_cutoff,
           presence_ratio, isi_violations); ~40k of ~137k units pass.
         - Spikes events carry QC-unit firing rates (Hz) in bin_size bins, as an
-          mne RawArray read through a SpecialLoader, not raw spike times.
+          mne RawArray read through a SpecialLoader, not raw spike times. The
+          10 ms bins resolve single image presentations (250 ms); use the
+          extractor's frequency to downsample.
     """
 
     url: tp.ClassVar[str] = (
@@ -84,7 +86,7 @@ class Siegle2021Survey(study.Study):
     amplitude_cutoff: float = 0.1
     presence_ratio: float = 0.95
     isi_violations: float = 0.5
-    bin_size: float = 0.1  # seconds; firing rates are sampled at 1 / bin_size Hz
+    bin_size: float = 0.01  # seconds; firing rates are sampled at 1 / bin_size Hz
 
     # Cache for each pynwb
     _loaded_session: str | None = None
@@ -148,6 +150,8 @@ class Siegle2021Survey(study.Study):
             subject=timeline["subject"],
         )
         trials = self.load_trials(session_id)
+        # session 754312389 has 2 natural_movie_one frames with stop < start (Allen timing error)
+        trials = trials[trials["stop_time"] >= trials["start_time"]]
         stimuli = pd.DataFrame(
             dict(
                 type="Stimulus",
@@ -163,13 +167,11 @@ class Siegle2021Survey(study.Study):
     ) -> mne.io.RawArray:
         """Firing rates (Hz) of the QC units, in bin_size bins, one channel per unit."""
         units = self.load_units(timeline["session"])
-        edges = np.arange(n_bins + 1) * self.bin_size
-        rates = np.stack(
-            [
-                np.histogram(st, bins=edges)[0] / self.bin_size
-                for st in units["spike_times"]
-            ]
-        )
+        rates = np.zeros((len(units), n_bins), dtype=np.float32)
+        for i, st in enumerate(units["spike_times"]):
+            idx = (st / self.bin_size).astype(np.int64)
+            rates[i] = np.bincount(idx[(idx >= 0) & (idx < n_bins)], minlength=n_bins)
+        rates /= self.bin_size
         info = mne.create_info(
             [f"unit_{uid}" for uid in units.index],
             sfreq=1 / self.bin_size,
@@ -238,7 +240,6 @@ class Siegle2021Survey(study.Study):
 
 
 if __name__ == "__main__":
-    import neuralset as ns
     from neuralset.events import etypes
 
     siegle = Siegle2021Survey(path="/mnt/data/datasets", query="timeline_index < 2")
@@ -250,21 +251,12 @@ if __name__ == "__main__":
     units = siegle.load_units(session_id)
     print(units.head())
     print(units.columns)
+    # peak-channel coordinates and brain area, one row per unit
+    print(units[["peak_channel_id", "x", "y", "z"]].head())
+    print(units[["peak_channel_id", "location"]].head())
 
     events = siegle.run()  # first two sessions, via the query
     rates_event = etypes.Spikes.from_dict(events[events.type == "Spikes"].iloc[0])
     print(rates_event.filepath)
     raw = rates_event.read()  # calls _load_firing_rates through the SpecialLoader
     print(raw)
-
-    # unit ids differ per session: "per_recording" keeps each session's own units
-    # (padded to the largest session when batching) instead of one row per unit id
-    extractor = ns.extractors.SpikesExtractor(channel_order="per_recording")
-    extractor.prepare(events)  # registers the units as channels
-    for _, session_events in events.groupby("timeline"):
-        stims = session_events[session_events.type == "Stimulus"]
-        scene = stims[stims.description == "natural_scenes"].iloc[0]
-        segment = extractor(
-            session_events, start=scene.start - 0.5, duration=2, trigger=scene
-        )
-        print(segment.shape)  # (units in this session, 2 s * 10 Hz)
