@@ -42,6 +42,9 @@ class Siegle2021Survey(study.Study):
           mne RawArray read through a SpecialLoader, not raw spike times. The
           10 ms bins resolve single image presentations (250 ms); use the
           extractor's frequency to downsample.
+        - Natural scene presentations are also Image events, with the template
+          .tiff as filepath and the image index (0-117) as frame; blank
+          presentations (frame -1) are only Stimulus events.
     """
 
     url: tp.ClassVar[str] = (
@@ -79,8 +82,8 @@ class Siegle2021Survey(study.Study):
     _info: tp.ClassVar[study.StudyInfo] = study.StudyInfo(
         num_timelines=58,
         num_subjects=58,
-        num_events_in_query=70389,
-        event_types_in_query={"Spikes", "Stimulus"},
+        num_events_in_query=76289,
+        event_types_in_query={"Spikes", "Stimulus", "Image"},
     )
 
     amplitude_cutoff: float = 0.1
@@ -160,7 +163,24 @@ class Siegle2021Survey(study.Study):
                 description=trials["stimulus_name"],
             )
         )
-        return pd.concat([pd.DataFrame([rates]), stimuli], ignore_index=True)
+        # natural scenes also as Image events; frame -1 is a blank screen
+        scenes = trials[
+            (trials["stimulus_name"] == "natural_scenes") & (trials["frame"] >= 0)
+        ]
+        templates = self._download_path / "natural_scene_templates"
+        images = pd.DataFrame(
+            dict(
+                type="Image",
+                start=scenes["start_time"],
+                duration=scenes["stop_time"] - scenes["start_time"],
+                filepath=[
+                    str(templates / f"natural_scene_{int(f)}.tiff")
+                    for f in scenes["frame"]
+                ],
+                frame=scenes["frame"].astype(int),
+            )
+        )
+        return pd.concat([pd.DataFrame([rates]), stimuli, images], ignore_index=True)
 
     def _load_firing_rates(
         self, timeline: dict[str, tp.Any], n_bins: int
