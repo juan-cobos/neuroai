@@ -48,6 +48,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from vector_quantize_pytorch import ResidualVQ
 
 # ---------------------------------------------------------------------------
 # 1. Direct PyNWB in-memory dataset (queried to image stimuli & sessions)
@@ -139,34 +140,41 @@ def load_session_in_memory(
         if scenes.empty:
             raise ValueError(f"{nwb_path.name} has no valid natural_scenes events.")
 
-        units = nwb.units.to_dataframe()
-        units = units[
-            (units["quality"] == "good")
-            & (units["amplitude_cutoff"] <= amplitude_cutoff)
-            & (units["presence_ratio"] >= presence_ratio)
-            & (units["isi_violations"] <= isi_violations)
-        ]
-        if units.empty:
+        # Filter QC units using only the 4 scalar columns (avoids loading all
+        # non-QC spike_times / waveforms via nwb.units.to_dataframe())
+        quality = np.asarray(nwb.units["quality"][:])
+        amp_cut = np.asarray(nwb.units["amplitude_cutoff"][:], dtype=np.float64)
+        pres_rat = np.asarray(nwb.units["presence_ratio"][:], dtype=np.float64)
+        isi_viol = np.asarray(nwb.units["isi_violations"][:], dtype=np.float64)
+        qc_indices = np.flatnonzero(
+            (quality == "good")
+            & (amp_cut <= amplitude_cutoff)
+            & (pres_rat >= presence_ratio)
+            & (isi_viol <= isi_violations)
+        )
+        if len(qc_indices) == 0:
             raise ValueError(f"{nwb_path.name} has no QC-passing units.")
 
         win_bins = round(duration / bin_size)
-        t_min = scenes["start_time"].min() + start_offset
-        t_max = scenes["start_time"].max() + start_offset + duration
+        t_min = float(scenes["start_time"].min()) + start_offset
+        t_max = float(scenes["start_time"].max()) + start_offset + duration
         n_bins = math.ceil((t_max - t_min) / bin_size) + 1
 
-        # Bin spikes into firing rates (Hz) over [t_min, t_max]
-        rates = np.zeros((len(units), n_bins), dtype=np.float32)
-        for i, st in enumerate(units["spike_times"]):
-            idx = np.floor((st - t_min) / bin_size)
+        # Bin & z-score each unit directly into float16 (avoids float32 full-session peak RAM)
+        rates = np.empty((len(qc_indices), n_bins), dtype=np.float16)
+        spike_times_col = nwb.units["spike_times"]
+        for row_i, unit_i in enumerate(qc_indices):
+            st = np.asarray(spike_times_col[int(unit_i)], dtype=np.float64)
+            idx = np.floor((st - t_min) / bin_size).astype(np.int64)
             valid = (idx >= 0) & (idx < n_bins)
             if valid.any():
-                rates[i] = np.bincount(idx[valid], minlength=n_bins)
-        rates /= bin_size
-
-    # Per-unit z-score across the session's natural-scenes span
-    mean = rates.mean(axis=1, keepdims=True)
-    std = rates.std(axis=1, keepdims=True) + 1e-5
-    rates = ((rates - mean) / std).astype(np.float16)
+                row = np.bincount(idx[valid], minlength=n_bins).astype(np.float32)
+                row /= bin_size
+                row -= row.mean()
+                row /= row.std() + 1e-5
+                rates[row_i] = row.astype(np.float16)
+            else:
+                rates[row_i] = 0.0
 
     window_starts: list[int] = []
     frames: list[int] = []
@@ -396,34 +404,13 @@ def sample_unit_time_mask(
 # ---------------------------------------------------------------------------
 
 
-def _kmeans_init(x: torch.Tensor, k: int, n_iters: int = 10) -> torch.Tensor:
-    """Initialize `k` centroids from `(N, D)` samples via Lloyd's k-means."""
-    n, _ = x.shape
-    if n >= k:
-        perm = torch.randperm(n, device=x.device)[:k]
-        centroids = x[perm].clone()
-    else:
-        reps = (k + n - 1) // n
-        centroids = x.repeat(reps, 1)[:k].clone()
-        centroids = centroids + 1e-4 * torch.randn_like(centroids)
-
-    for _ in range(n_iters):
-        dists = torch.cdist(x, centroids)
-        assign = dists.argmin(dim=-1)
-        counts = torch.bincount(assign, minlength=k).float()
-        sums = torch.zeros_like(centroids)
-        sums.index_add_(0, assign, x)
-        non_empty = counts > 0
-        centroids[non_empty] = sums[non_empty] / counts[non_empty].unsqueeze(-1)
-    return centroids
-
-
 class ResidualQuantizer(nn.Module):
-    """Online EMA Residual Vector Quantizer (RVQ) for continuous patch targets.
+    """Online EMA Residual Vector Quantizer backed by `vector_quantize_pytorch.ResidualVQ`.
 
     Matches UBM's single-stage pretraining quantizer:
       - Initializes each residual level with k-means on the first training batch.
-      - Updates codebooks via EMA (`decay=0.99`) until `freeze_after_steps`.
+      - Updates codebooks via EMA (`decay=0.99`) with dead-code replacement until
+        `freeze_after_steps`.
       - Returns discrete code indices `(N, num_quantizers)` for `CodeCrossEntropyLoss`.
     """
 
@@ -434,94 +421,56 @@ class ResidualQuantizer(nn.Module):
         codebook_size: int = 512,
         decay: float = 0.99,
         freeze_after_steps: int = 1000,
-        kmeans_samples: int = 8192,
     ) -> None:
         super().__init__()
-        self.patch_size = patch_size
-        self.num_quantizers = num_quantizers
-        self.codebook_size = codebook_size
-        self.decay = decay
         self.freeze_after_steps = freeze_after_steps
-        self.kmeans_samples = kmeans_samples
-
-        self.register_buffer(
-            "codebooks",
-            torch.zeros(num_quantizers, codebook_size, patch_size),
+        self.rvq = ResidualVQ(
+            dim=patch_size,
+            num_quantizers=num_quantizers,
+            codebook_size=codebook_size,
+            decay=decay,
+            kmeans_init=True,
+            dead_code_threshold_ratio=0.1,
         )
-        self.register_buffer(
-            "cluster_size",
-            torch.ones(num_quantizers, codebook_size),
-        )
-        self.register_buffer(
-            "embed_avg",
-            torch.zeros(num_quantizers, codebook_size, patch_size),
-        )
-        self.register_buffer("initialized", torch.tensor(False))
+        self.rvq.requires_grad_(False)
         self.register_buffer("step", torch.tensor(0, dtype=torch.long))
 
     @torch.no_grad()
-    def _init_from_batch(self, x: torch.Tensor) -> None:
-        if x.shape[0] > self.kmeans_samples:
-            idx = torch.randperm(x.shape[0], device=x.device)[: self.kmeans_samples]
-            residual = x[idx].float()
-        else:
-            residual = x.float().clone()
-
-        for q in range(self.num_quantizers):
-            centroids = _kmeans_init(residual, self.codebook_size)
-            self.codebooks[q].copy_(centroids)
-            self.embed_avg[q].copy_(centroids)
-            self.cluster_size[q].fill_(1.0)
-            codes = torch.cdist(residual, centroids).argmin(dim=-1)
-            residual = residual - centroids[codes]
-        self.initialized.fill_(True)
-
-    @torch.no_grad()
-    def forward(self, x: torch.Tensor, *, update: bool = True) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Quantize `(N, patch_size)` targets -> discrete codes `(N, num_quantizers)`."""
-        x_f = x.detach().float()
-        if not bool(self.initialized):
-            self._init_from_batch(x_f)
-
-        residual = x_f
-        all_codes = []
-        do_update = update and (int(self.step) < self.freeze_after_steps)
-
-        for q in range(self.num_quantizers):
-            cb = self.codebooks[q]  # (K, P)
-            dists = (
-                residual.pow(2).sum(dim=-1, keepdim=True)
-                + cb.pow(2).sum(dim=-1).unsqueeze(0)
-                - 2.0 * (residual @ cb.t())
-            )
-            codes = dists.argmin(dim=-1)  # (N,)
-            all_codes.append(codes)
-
-            if do_update:
-                counts = torch.bincount(codes, minlength=self.codebook_size).float()
-                sums = torch.zeros_like(cb)
-                sums.index_add_(0, codes, residual)
-
-                self.cluster_size[q].mul_(self.decay).add_(
-                    counts,
-                    alpha=1.0 - self.decay,
-                )
-                self.embed_avg[q].mul_(self.decay).add_(sums, alpha=1.0 - self.decay)
-
-                n_total = self.cluster_size[q].sum()
-                smoothed = (
-                    (self.cluster_size[q] + 1e-5)
-                    / (n_total + self.codebook_size * 1e-5)
-                    * n_total
-                )
-                self.codebooks[q].copy_(self.embed_avg[q] / smoothed.unsqueeze(-1))
-
-            residual = residual - self.codebooks[q][codes]
-
+        do_update = self.training and (int(self.step) < self.freeze_after_steps)
+        self.rvq.train(do_update)
+        _, indices, _ = self.rvq(x.float())
         if do_update:
             self.step.add_(1)
+        return indices  # (N, Q)
 
-        return torch.stack(all_codes, dim=-1)  # (N, Q)
+
+class ProductQuantizer(nn.Module):
+    """Frozen random-projection Product Quantizer (BEST-RQ style)."""
+
+    def __init__(
+        self,
+        patch_size: int,
+        num_quantizers: int = 4,
+        codebook_size: int = 512,
+        code_dim: int = 8,
+    ) -> None:
+        super().__init__()
+        self.num_quantizers = num_quantizers
+        self.code_dim = code_dim
+        self.proj = nn.Linear(patch_size, num_quantizers * code_dim, bias=False)
+        self.proj.requires_grad_(False)
+        self.register_buffer(
+            "codebooks",
+            F.normalize(torch.randn(num_quantizers, codebook_size, code_dim), dim=-1),
+        )
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = self.proj(x.float()).reshape(-1, self.num_quantizers, self.code_dim)
+        features = F.normalize(features, dim=-1)
+        return torch.einsum("nqd,qkd->nqk", features, self.codebooks).argmax(dim=-1)
 
 
 class CodeCrossEntropyLoss(nn.Module):
@@ -636,8 +585,10 @@ class AxialNeuropixelsMAE(nn.Module):
         ff_mult: int = 4,
         dropout: float = 0.0,
         mask_ratio: float = 0.75,
+        quantizer_type: str = "rvq",
         num_quantizers: int = 4,
         codebook_size: int = 512,
+        code_dim: int = 8,
         label_smoothing: float = 0.1,
         target_normalization: bool = True,
         regressed_log_std_weight: float = 1.0,
@@ -674,12 +625,22 @@ class AxialNeuropixelsMAE(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.code_head = nn.Linear(dim, num_quantizers * codebook_size)
         self.log_std_head = nn.Linear(dim, 1) if regressed_log_std_weight > 0.0 else None
-        self.quantizer = ResidualQuantizer(
-            patch_size=patch_size,
-            num_quantizers=num_quantizers,
-            codebook_size=codebook_size,
-            freeze_after_steps=freeze_quantizer_after,
-        )
+        if quantizer_type == "rvq":
+            self.quantizer: nn.Module = ResidualQuantizer(
+                patch_size=patch_size,
+                num_quantizers=num_quantizers,
+                codebook_size=codebook_size,
+                freeze_after_steps=freeze_quantizer_after,
+            )
+        elif quantizer_type == "pq":
+            self.quantizer = ProductQuantizer(
+                patch_size=patch_size,
+                num_quantizers=num_quantizers,
+                codebook_size=codebook_size,
+                code_dim=code_dim,
+            )
+        else:
+            raise ValueError(f"Unknown quantizer_type={quantizer_type!r}")
         self.code_loss = CodeCrossEntropyLoss(
             codebook_size=codebook_size,
             label_smoothing=label_smoothing,
@@ -754,8 +715,8 @@ class AxialNeuropixelsMAE(nn.Module):
         else:
             quant_input = target_masked
 
-        # Quantize targets into discrete RVQ codes -> (N_masked, Q)
-        target_codes = self.quantizer(quant_input, update=self.training)
+        # Quantize targets into discrete codes -> (N_masked, Q)
+        target_codes = self.quantizer(quant_input)
 
         # Predict code logits -> (N_masked, Q, K) and compute CodeCrossEntropyLoss
         logits = self.code_head(encoded_masked).reshape(
@@ -919,12 +880,25 @@ def parse_args() -> argparse.Namespace:
         default=0.75,
         help="Fraction of patches masked",
     )
-    p.add_argument("--num-quantizers", type=int, default=4, help="RVQ levels")
+    p.add_argument(
+        "--quantizer",
+        type=str,
+        default="rvq",
+        choices=["rvq", "pq"],
+        help="Target quantizer: 'rvq' (EMA residual VQ) or 'pq' (frozen random product quantizer)",
+    )
+    p.add_argument("--num-quantizers", type=int, default=4, help="Number of codebooks")
     p.add_argument(
         "--codebook-size",
         type=int,
         default=512,
-        help="RVQ codebook size per level",
+        help="Codebook size per quantizer",
+    )
+    p.add_argument(
+        "--code-dim",
+        type=int,
+        default=8,
+        help="Subspace dimension per codebook (used when --quantizer pq)",
     )
     p.add_argument(
         "--label-smoothing",
@@ -1022,21 +996,25 @@ def main() -> None:
         depth=args.depth,
         heads=args.heads,
         mask_ratio=args.mask_ratio,
+        quantizer_type=args.quantizer,
         num_quantizers=args.num_quantizers,
         codebook_size=args.codebook_size,
+        code_dim=args.code_dim,
         label_smoothing=args.label_smoothing,
         regressed_log_std_weight=args.log_std_weight,
         min_time_patches=16,
     ).to(device)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     print(
-        f"AxialNeuropixelsMAE parameters: {sum(p.numel() for p in model.parameters()):,}",
+        f"AxialNeuropixelsMAE ({args.quantizer}) trainable parameters: "
+        f"{sum(p.numel() for p in trainable_params):,}",
     )
 
     if args.verify:
         first_batch = next(iter(train_loader))
         verify_invariants(model, first_batch, device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.05)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
         T_max=max(args.epochs, 1),
